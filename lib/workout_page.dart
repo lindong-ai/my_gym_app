@@ -24,6 +24,7 @@ class WorkoutPage extends StatefulWidget {
 }
 
 class _WorkoutPageState extends State<WorkoutPage> {
+  // 预设动作库
   final Map<String, List<String>> defaultExercises = {
     '胸': ['平板杠铃卧推', '上斜哑铃卧推', '绳索夹胸', '双杠臂屈伸', '器械推胸', '俯卧撑'],
     '背': ['高位下拉', '坐姿划船', '引体向上', '杠铃划船', '直臂下压', '山羊挺身'],
@@ -31,6 +32,9 @@ class _WorkoutPageState extends State<WorkoutPage> {
     '手臂': ['二头弯举', '三头下压', '锤式弯举', '窄距卧推', '牧师凳弯举'],
     '腿': ['深蹲', '腿举', '哈克深蹲', '腿屈伸', '直腿硬拉', '俯卧腿弯举'],
   };
+
+  // 🔥 新增：自定义动作的临时字典 (动作名 -> 部位)
+  Map<String, String> customExerciseMap = {};
 
   List<String> todaysExercises = [];
   List<PendingRecord> tempRecords = [];
@@ -45,50 +49,173 @@ class _WorkoutPageState extends State<WorkoutPage> {
   void dispose() { _uiTimer?.cancel(); super.dispose(); }
 
   Future<void> _initWorkout() async {
+    // 1. 恢复模式
     if (widget.restoreData != null && widget.restoreData!.isNotEmpty) {
       setState(() {
         tempRecords = widget.restoreData!;
-        for (var r in tempRecords) { if (!todaysExercises.contains(r.exercise)) todaysExercises.add(r.exercise); }
-      });
-    }
-    for (var muscle in widget.targetMuscles) {
-      List<String> history = await DatabaseHelper.instance.getLastWorkoutExercises(muscle);
-      setState(() {
-        if (history.isNotEmpty) {
-          for (var h in history) { if (!todaysExercises.contains(h)) todaysExercises.add(h); }
-        } else {
-          if (defaultExercises.containsKey(muscle)) {
-            for (var d in defaultExercises[muscle]!.take(3)) { if (!todaysExercises.contains(d)) todaysExercises.add(d); }
-          }
+        for (var r in tempRecords) {
+          if (!todaysExercises.contains(r.exercise)) todaysExercises.add(r.exercise);
+          // 恢复时顺便记住部位，防止下次找不到
+          customExerciseMap[r.exercise] = r.muscle;
         }
       });
+      return; 
     }
+
+    // 2. 智能组合模式
+    List<String> comboHistory = await DatabaseHelper.instance.getExercisesByCombination(widget.targetMuscles);
+    if (comboHistory.isNotEmpty) {
+      if (mounted) {
+        setState(() => todaysExercises = comboHistory);
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已加载智能训练模板 🧠'), duration: Duration(seconds: 2)));
+      }
+      return;
+    }
+
+    // 3. 拼凑模式
+    List<String> mixedList = [];
+    for (var muscle in widget.targetMuscles) {
+      List<String> history = await DatabaseHelper.instance.getLastWorkoutExercises(muscle);
+      if (history.isNotEmpty) {
+        for (var h in history) { if (!mixedList.contains(h)) mixedList.add(h); }
+      } else {
+        if (defaultExercises.containsKey(muscle)) {
+          for (var d in defaultExercises[muscle]!.take(3)) { if (!mixedList.contains(d)) mixedList.add(d); }
+        }
+      }
+    }
+    if (mounted) setState(() => todaysExercises = mixedList);
   }
 
+  // 🔥 核心修改：查找部位逻辑升级
+  String _findMuscleForExercise(String exerciseName) {
+    // 1. 先查自定义字典 (用户刚才手动指定的)
+    if (customExerciseMap.containsKey(exerciseName)) {
+      return customExerciseMap[exerciseName]!;
+    }
+
+    // 2. 再查默认库
+    for (var entry in defaultExercises.entries) {
+      if (entry.value.contains(exerciseName)) {
+        return entry.key; 
+      }
+    }
+    
+    // 3. 实在找不到，默认为选中的第一个部位 (兜底)
+    return widget.targetMuscles.isNotEmpty ? widget.targetMuscles.first : "其他";
+  }
+
+  // 🔥 核心修改：添加动作弹窗
   void _showAddExerciseDialog() {
-    showModalBottomSheet(context: context, backgroundColor: Colors.grey[900], isScrollControlled: true, builder: (context) {
-      return Container(height: 500, padding: const EdgeInsets.all(16), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const Text("添加动作", style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)), const SizedBox(height: 10),
-        Expanded(child: ListView(children: widget.targetMuscles.map((muscle) {
-          final list = defaultExercises[muscle] ?? [];
-          return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(muscle, style: const TextStyle(color: Colors.blueAccent, fontSize: 16)),
-            Wrap(spacing: 8, children: list.map((ex) {
-              final isAdded = todaysExercises.contains(ex);
-              return ActionChip(label: Text(ex), backgroundColor: isAdded ? Colors.green[800] : Colors.grey[800], labelStyle: const TextStyle(color: Colors.white), onPressed: () { if (!isAdded) { setState(() => todaysExercises.add(ex)); Navigator.pop(context); } });
-            }).toList()), const SizedBox(height: 10),
-          ]);
-        }).toList())),
-        TextField(style: const TextStyle(color: Colors.white), decoration: const InputDecoration(hintText: '自定义动作...', hintStyle: TextStyle(color: Colors.grey), enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.grey))), onSubmitted: (val) { if (val.isNotEmpty) { setState(() => todaysExercises.add(val)); Navigator.pop(context); } })
-      ]));
-    });
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.grey[900],
+      isScrollControlled: true, // 允许全屏防止键盘遮挡
+      builder: (context) {
+        return Padding(
+          padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+          child: Container(
+            height: 500,
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text("添加动作", style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 10),
+                Expanded(
+                  child: ListView(
+                    children: widget.targetMuscles.map((muscle) {
+                      final list = defaultExercises[muscle] ?? [];
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(muscle, style: const TextStyle(color: Colors.blueAccent, fontSize: 16)),
+                          Wrap(spacing: 8, children: list.map((ex) {
+                            final isAdded = todaysExercises.contains(ex);
+                            return ActionChip(
+                              label: Text(ex),
+                              backgroundColor: isAdded ? Colors.green[800] : Colors.grey[800],
+                              labelStyle: const TextStyle(color: Colors.white),
+                              onPressed: () { if (!isAdded) { setState(() => todaysExercises.add(ex)); Navigator.pop(context); } },
+                            );
+                          }).toList()),
+                          const SizedBox(height: 10),
+                        ],
+                      );
+                    }).toList(),
+                  ),
+                ),
+                // 输入框
+                TextField(
+                  style: const TextStyle(color: Colors.white),
+                  decoration: const InputDecoration(
+                    hintText: '输入自定义动作...',
+                    hintStyle: TextStyle(color: Colors.grey),
+                    enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.grey)),
+                  ),
+                  onSubmitted: (val) async {
+                    if (val.isNotEmpty) {
+                      // 🔥 检查是否是陌生动作
+                      String muscle = _findMuscleForExercise(val);
+                      bool isUnknown = !defaultExercises.values.any((list) => list.contains(val)) && !customExerciseMap.containsKey(val);
+
+                      if (isUnknown) {
+                        // 如果不认识，询问用户
+                        String? selectedMuscle = await _showMuscleSelectionDialog(val);
+                        if (selectedMuscle != null) {
+                          // 记下来！
+                          setState(() {
+                            customExerciseMap[val] = selectedMuscle;
+                            todaysExercises.add(val);
+                          });
+                          Navigator.pop(context);
+                        }
+                      } else {
+                        // 认识，直接加
+                        setState(() => todaysExercises.add(val));
+                        Navigator.pop(context);
+                      }
+                    }
+                  },
+                )
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  // 🔥 新增：询问部位的弹窗
+  Future<String?> _showMuscleSelectionDialog(String exerciseName) async {
+    return await showDialog<String>(
+      context: context,
+      builder: (context) {
+        return SimpleDialog(
+          backgroundColor: Colors.grey[900],
+          title: Text('"$exerciseName" 是练哪里的？', style: const TextStyle(color: Colors.white, fontSize: 18)),
+          children: [
+            ...defaultExercises.keys.map((m) => SimpleDialogOption(
+              padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 24),
+              child: Text(m, style: const TextStyle(color: Colors.blueAccent, fontSize: 16)),
+              onPressed: () => Navigator.pop(context, m),
+            )),
+            SimpleDialogOption(
+              padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 24),
+              child: const Text("其他", style: TextStyle(color: Colors.grey, fontSize: 16)),
+              onPressed: () => Navigator.pop(context, "其他"),
+            ),
+          ],
+        );
+      }
+    );
   }
 
   void _removeExercise(int index) {
     final name = todaysExercises[index];
     setState(() { todaysExercises.removeAt(index); tempRecords.removeWhere((r) => r.exercise == name); });
     _saveDraft();
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已移除动作: $name'), duration: const Duration(seconds: 1)));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已移除: $name'), duration: const Duration(seconds: 1)));
   }
 
   Future<void> _saveDraft() async {
@@ -116,10 +243,20 @@ class _WorkoutPageState extends State<WorkoutPage> {
 
   void _stopTimer() { _uiTimer?.cancel(); NotificationHelper.cancel(); setState(() => _isResting = false); }
 
+  // 🔥 提交时使用 batchTimestamp 修复毫秒误差
   Future<void> _finishWorkout() async {
     if (tempRecords.isEmpty) return;
     showDialog(context: context, barrierDismissible: false, builder: (c) => const Center(child: CircularProgressIndicator()));
-    for (var record in tempRecords) { await DatabaseHelper.instance.insertRecord(record.muscle, record.exercise, record.weight, record.reps, record.rir, record.isCore); }
+    
+    // 统一时间戳
+    final int batchTimestamp = DateTime.now().millisecondsSinceEpoch;
+
+    for (var record in tempRecords) {
+      await DatabaseHelper.instance.insertRecord(
+        record.muscle, record.exercise, record.weight, record.reps, record.rir, record.isCore, 
+        batchTimestamp 
+      );
+    }
     await _clearDraft();
     if (mounted) { Navigator.pop(context); Navigator.pop(context); ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('🎉 训练完成！'))); }
   }
@@ -128,19 +265,14 @@ class _WorkoutPageState extends State<WorkoutPage> {
     showDialog(context: context, builder: (context) => AlertDialog(backgroundColor: Colors.grey[900], title: const Text('放弃本次训练？', style: TextStyle(color: Colors.white)), content: const Text('所有记录将丢失。', style: TextStyle(color: Colors.grey)), actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')), TextButton(onPressed: () { _clearDraft(); Navigator.pop(context); Navigator.pop(context); }, child: const Text('放弃', style: TextStyle(color: Colors.redAccent)))]));
   }
 
-  // 🔥 核心修改：支持删除单组数据
-  // isAdding=false 时，会从 tempRecords 中移除对应的数据
   void _onRecordChange(String exerciseName, String weight, String reps, int rir, bool isCore, bool isAdding) {
     if (isAdding) {
-      String muscle = widget.targetMuscles.isNotEmpty ? widget.targetMuscles.first : "其他";
-      tempRecords.add(PendingRecord(muscle: muscle, exercise: exerciseName, weight: weight, reps: reps, rir: rir, isCore: isCore, timestamp: DateTime.now().millisecondsSinceEpoch));
+      // 🔥 使用升级后的查找逻辑
+      String realMuscle = _findMuscleForExercise(exerciseName);
+      tempRecords.add(PendingRecord(muscle: realMuscle, exercise: exerciseName, weight: weight, reps: reps, rir: rir, isCore: isCore, timestamp: DateTime.now().millisecondsSinceEpoch));
     } else {
-      // 移除时，匹配 动作名、重量、次数
-      // 注意：这里可能会误删相同重量次数的另一组，但实际影响不大
       final index = tempRecords.indexWhere((r) => r.exercise == exerciseName && r.weight == weight && r.reps == reps);
-      if (index != -1) {
-        tempRecords.removeAt(index);
-      }
+      if (index != -1) tempRecords.removeAt(index);
     }
     setState(() {}); _saveDraft();
   }
@@ -180,6 +312,7 @@ class _WorkoutPageState extends State<WorkoutPage> {
   }
 }
 
+// --- ExerciseCard 及其 SetData 保持不变 (已包含休息时长修改逻辑) ---
 class ExerciseCard extends StatefulWidget {
   final String name;
   final Function(int) onSetCompleted;
@@ -197,10 +330,7 @@ class SetData {
 class _ExerciseCardState extends State<ExerciseCard> with AutomaticKeepAliveClientMixin {
   @override
   bool get wantKeepAlive => true;
-  int restSeconds = 90; 
-  List<SetData> sets = [];
-  bool isLoading = true;
-  bool isCoreAction = false;
+  int restSeconds = 90; List<SetData> sets = []; bool isLoading = true; bool isCoreAction = false;
 
   @override
   void initState() { super.initState(); _initSetData(); }
@@ -216,8 +346,7 @@ class _ExerciseCardState extends State<ExerciseCard> with AutomaticKeepAliveClie
     TextEditingController controller = TextEditingController(text: restSeconds.toString());
     showDialog(context: context, builder: (context) {
       return AlertDialog(
-        backgroundColor: Colors.grey[900],
-        title: const Text('休息时长 (秒)', style: TextStyle(color: Colors.white)),
+        backgroundColor: Colors.grey[900], title: const Text('休息时长 (秒)', style: TextStyle(color: Colors.white)),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
           TextField(controller: controller, keyboardType: TextInputType.number, textAlign: TextAlign.center, style: const TextStyle(fontSize: 32, color: Colors.blueAccent, fontWeight: FontWeight.bold), decoration: const InputDecoration(border: InputBorder.none, suffixText: '秒', suffixStyle: TextStyle(color: Colors.grey, fontSize: 16))),
           const SizedBox(height: 20),
@@ -235,19 +364,11 @@ class _ExerciseCardState extends State<ExerciseCard> with AutomaticKeepAliveClie
     return await showDialog<int>(context: context, builder: (context) => AlertDialog(backgroundColor: Colors.grey[900], title: const Text('余量 (RIR)', style: TextStyle(color: Colors.white)), content: Wrap(spacing: 10, children: [0, 1, 2, 3, 4].map((rir) => ChoiceChip(label: Text(rir == 4 ? '4+' : '$rir', style: const TextStyle(color: Colors.white)), selected: false, backgroundColor: Colors.grey[800], onSelected: (_) => Navigator.pop(context, rir))).toList())));
   }
 
-  // 🔥 核心逻辑：删除单组
   void _removeSet(int index) {
-    if (sets.length <= 1) return; // 至少保留一组
+    if (sets.length <= 1) return;
     final removedSet = sets[index];
-    
-    setState(() {
-      sets.removeAt(index);
-    });
-
-    // 如果该组已经打钩（已提交），需要通知父组件将其从草稿中移除
-    if (removedSet.isDone) {
-      widget.onDataChanged(widget.name, removedSet.weightCtrl.text, removedSet.repsCtrl.text, removedSet.rir, isCoreAction, false);
-    }
+    setState(() { sets.removeAt(index); });
+    if (removedSet.isDone) { widget.onDataChanged(widget.name, removedSet.weightCtrl.text, removedSet.repsCtrl.text, removedSet.rir, isCoreAction, false); }
   }
 
   @override
@@ -262,15 +383,7 @@ class _ExerciseCardState extends State<ExerciseCard> with AutomaticKeepAliveClie
       ...sets.asMap().entries.map((entry) {
         SetData set = entry.value;
         return Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Row(children: [
-          // 🔥 每一行最左边增加删除按钮 (X)
-          GestureDetector(
-             onTap: () => _removeSet(entry.key),
-             child: const Padding(
-               padding: EdgeInsets.only(right: 12),
-               child: Icon(Icons.close, color: Colors.redAccent, size: 20),
-             ),
-          ),
-          
+          GestureDetector(onTap: () => _removeSet(entry.key), child: const Padding(padding: EdgeInsets.only(right: 12), child: Icon(Icons.close, color: Colors.redAccent, size: 20))),
           Expanded(child: TextField(controller: set.weightCtrl, keyboardType: TextInputType.number, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white), decoration: InputDecoration(suffixText: 'KG', isDense: true, filled: true, fillColor: Colors.black, border: OutlineInputBorder(borderRadius: BorderRadius.circular(8))))), const SizedBox(width: 10),
           Expanded(child: TextField(controller: set.repsCtrl, keyboardType: TextInputType.number, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white), decoration: InputDecoration(suffixText: '次', isDense: true, filled: true, fillColor: Colors.black, border: OutlineInputBorder(borderRadius: BorderRadius.circular(8))))), const SizedBox(width: 15),
           GestureDetector(onTap: () async { if (!set.isDone) { final rir = await _showRIRDialog(); if (rir == null) return; setState(() { set.rir = rir; set.isDone = true; }); widget.onSetCompleted(restSeconds); widget.onDataChanged(widget.name, set.weightCtrl.text, set.repsCtrl.text, set.rir, isCoreAction, true); } else { setState(() => set.isDone = false); widget.onDataChanged(widget.name, set.weightCtrl.text, set.repsCtrl.text, set.rir, isCoreAction, false); } }, child: Icon(set.isDone ? Icons.check_circle : Icons.check_circle_outline, color: set.isDone ? Colors.greenAccent : Colors.grey, size: 30))

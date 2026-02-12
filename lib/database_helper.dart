@@ -79,16 +79,48 @@ class DatabaseHelper {
     return {'total': Sqflite.firstIntValue(totalResult) ?? 0, 'month': Sqflite.firstIntValue(monthResult) ?? 0};
   }
 
+  // 🔥 [修复版] 获取极限力量趋势 (每天只取最大的那个 1RM)
   Future<List<Map<String, dynamic>>> getExerciseTrendData(String exerciseName) async {
     final db = await instance.database;
-    final result = await db.query('records', where: 'exercise = ?', whereArgs: [exerciseName], orderBy: 'date ASC');
-    return result.map((row) {
+    
+    // 1. 查出所有记录
+    final result = await db.query(
+      'records', 
+      where: 'exercise = ?', 
+      whereArgs: [exerciseName], 
+      orderBy: 'date ASC'
+    );
+
+    // 2. 内存分组处理
+    Map<String, Map<String, dynamic>> dailyMax = {}; // key: 日期, value: 当天最强的那条记录
+
+    for (var row in result) {
+      // 统一转换日期 key (yyyy-MM-dd)
+      DateTime dt = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
+      String dayKey = "${dt.year}-${dt.month}-${dt.day}";
+
       double w = double.tryParse(row['weight'].toString()) ?? 0;
       int r = int.tryParse(row['reps'].toString()) ?? 0;
       int rir = row['rir'] as int? ?? 0;
-      double oneRM = w * (1 + (r + rir) / 30.0);
-      return {'date': row['date'], 'oneRM': oneRM};
-    }).toList();
+      
+      // 计算这一组的 1RM
+      double current1RM = w * (1 + (r + rir) / 30.0);
+
+      // 🔥 核心逻辑：打擂台
+      // 如果当天还没记录，或者当前这组比之前记录的更强，就更新
+      if (!dailyMax.containsKey(dayKey) || current1RM > (dailyMax[dayKey]!['oneRM'] as double)) {
+        dailyMax[dayKey] = {
+          'date': row['date'], // 保留时间戳用于排序
+          'oneRM': current1RM
+        };
+      }
+    }
+
+    // 3. 转回列表并按时间排序
+    List<Map<String, dynamic>> finalList = dailyMax.values.toList();
+    finalList.sort((a, b) => (a['date'] as int).compareTo(b['date'] as int));
+
+    return finalList;
   }
 
   Future<List<String>> getCoreExercises() async {
@@ -147,54 +179,74 @@ class DatabaseHelper {
     // 因为是倒序查的，为了符合训练习惯，我们把列表反转回来（先做的动作排前面）
     return exercises.reversed.toList();
   }
-  // 🔥 [新增] 智能组合记忆：根据选中的肌群组合，查找最近一次完全匹配的训练课表
+
+  // 🔥 必须确保这个函数存在，智能组合记忆才能生效
   Future<List<String>> getExercisesByCombination(Set<String> targetMuscles) async {
     final db = await instance.database;
-    
-    // 取出所有数据（为了性能，取最近 1000 条）
-    final allRecords = await db.query('records', orderBy: 'date DESC', limit: 1000);
-    
-    if (allRecords.isEmpty) return [];
+    final datesResult = await db.rawQuery("SELECT DISTINCT date FROM records ORDER BY date DESC LIMIT 100");
+    if (datesResult.isEmpty) return [];
 
-    // 内存分组：按 "yyyy-MM-dd" 分组
-    Map<String, Set<String>> dailyMuscles = {};
-    Map<String, List<String>> dailyExercises = {};
+    for (var row in datesResult) {
+      int date = row['date'] as int;
+      final musclesResult = await db.rawQuery("SELECT DISTINCT muscle FROM records WHERE date = ?", [date]);
+      Set<String> dayMuscles = musclesResult.map((e) => e['muscle'] as String).toSet();
 
-    for (var row in allRecords) {
-      DateTime dt = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
-      String dateKey = "${dt.year}-${dt.month}-${dt.day}"; // 生成日期 Key
-      
-      String muscle = row['muscle'] as String;
-      String exercise = row['exercise'] as String;
-
-      // 初始化
-      if (!dailyMuscles.containsKey(dateKey)) {
-        dailyMuscles[dateKey] = {};
-        dailyExercises[dateKey] = [];
-      }
-
-      dailyMuscles[dateKey]!.add(muscle);
-      
-      // 注意：这里是倒序遍历的，所以动作是倒序进去的
-      if (!dailyExercises[dateKey]!.contains(exercise)) {
-        dailyExercises[dateKey]!.add(exercise);
+      // 核心比对：只有肌群组合完全一致才算匹配
+      if (dayMuscles.length == targetMuscles.length && dayMuscles.containsAll(targetMuscles)) {
+        final exercisesResult = await db.rawQuery("SELECT DISTINCT exercise FROM records WHERE date = ? ORDER BY id ASC", [date]);
+        return exercisesResult.map((e) => e['exercise'] as String).toList();
       }
     }
-
-    // 遍历每一天，寻找匹配
-    for (var dateKey in dailyMuscles.keys) {
-      final musclesThatDay = dailyMuscles[dateKey]!;
-      
-      // 核心比对：集合内容是否一致
-      if (musclesThatDay.length == targetMuscles.length && 
-          musclesThatDay.containsAll(targetMuscles)) {
-        
-        // 找到了匹配的那一天！
-        // 因为上面是倒序添加的，这里要反转一下恢复正常训练顺序
-        return dailyExercises[dateKey]!.reversed.toList();
-      }
-    }
-
     return [];
+  }
+  // 🔥 [新增] 获取“标准化容量”趋势 (每天取容量最大的 4 组)
+  Future<List<Map<String, dynamic>>> getExerciseVolumeData(String exerciseName) async {
+    final db = await instance.database;
+    
+    // 1. 查出该动作的所有记录，按日期和 ID 排序
+    final result = await db.query(
+      'records', 
+      columns: ['date', 'weight', 'reps'],
+      where: 'exercise = ?', 
+      whereArgs: [exerciseName], 
+      orderBy: 'date ASC, id ASC'
+    );
+
+    // 2. 在内存中按天分组处理
+    Map<String, List<double>> dailySets = {}; // key: 日期, value: [每组容量...]
+    Map<String, int> dailyTimestamps = {}; // key: 日期, value: 时间戳
+
+    for (var row in result) {
+      DateTime dt = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
+      String dayKey = "${dt.year}-${dt.month}-${dt.day}";
+      
+      double weight = double.tryParse(row['weight'].toString()) ?? 0;
+      int reps = int.tryParse(row['reps'].toString()) ?? 0;
+      double volume = weight * reps;
+
+      if (!dailySets.containsKey(dayKey)) {
+        dailySets[dayKey] = [];
+        dailyTimestamps[dayKey] = row['date'] as int;
+      }
+      dailySets[dayKey]!.add(volume);
+    }
+
+    // 3. 计算每一天的“前4组最大容量”
+    List<Map<String, dynamic>> finalData = [];
+    
+    dailySets.forEach((key, volumes) {
+      // 降序排列，取最大的 4 组（排除热身组干扰）
+      // 如果你坚持要“按顺序的前4组”，就把这行 sort 去掉即可
+      volumes.sort((a, b) => b.compareTo(a)); 
+      
+      double totalVolume = volumes.take(4).fold(0, (sum, v) => sum + v);
+      
+      finalData.add({
+        'date': dailyTimestamps[key],
+        'volume': totalVolume
+      });
+    });
+
+    return finalData;
   }
 }
