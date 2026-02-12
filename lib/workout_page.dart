@@ -25,11 +25,11 @@ class WorkoutPage extends StatefulWidget {
 
 class _WorkoutPageState extends State<WorkoutPage> {
   final Map<String, List<String>> defaultExercises = {
-    '胸': ['平板杠铃卧推', '上斜哑铃卧推', '绳索夹胸', '双杠臂屈伸', '器械推胸'],
-    '背': ['高位下拉', '坐姿划船', '引体向上', '杠铃划船', '直臂下压'],
-    '肩': ['哑铃推举', '侧平举', '面拉', '反向飞鸟', '史密斯推举'],
-    '手臂': ['二头弯举', '三头下压', '锤式弯举', '窄距卧推'],
-    '腿': ['深蹲', '腿举', '哈克深蹲', '腿屈伸', '直腿硬拉'],
+    '胸': ['平板杠铃卧推', '上斜哑铃卧推', '绳索夹胸', '双杠臂屈伸', '器械推胸', '俯卧撑'],
+    '背': ['高位下拉', '坐姿划船', '引体向上', '杠铃划船', '直臂下压', '山羊挺身'],
+    '肩': ['哑铃推举', '侧平举', '面拉', '反向飞鸟', '史密斯推举', '前平举'],
+    '手臂': ['二头弯举', '三头下压', '锤式弯举', '窄距卧推', '牧师凳弯举'],
+    '腿': ['深蹲', '腿举', '哈克深蹲', '腿屈伸', '直腿硬拉', '俯卧腿弯举'],
   };
 
   List<String> todaysExercises = [];
@@ -88,7 +88,7 @@ class _WorkoutPageState extends State<WorkoutPage> {
     final name = todaysExercises[index];
     setState(() { todaysExercises.removeAt(index); tempRecords.removeWhere((r) => r.exercise == name); });
     _saveDraft();
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已移除: $name'), duration: const Duration(seconds: 1)));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已移除动作: $name'), duration: const Duration(seconds: 1)));
   }
 
   Future<void> _saveDraft() async {
@@ -128,12 +128,19 @@ class _WorkoutPageState extends State<WorkoutPage> {
     showDialog(context: context, builder: (context) => AlertDialog(backgroundColor: Colors.grey[900], title: const Text('放弃本次训练？', style: TextStyle(color: Colors.white)), content: const Text('所有记录将丢失。', style: TextStyle(color: Colors.grey)), actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')), TextButton(onPressed: () { _clearDraft(); Navigator.pop(context); Navigator.pop(context); }, child: const Text('放弃', style: TextStyle(color: Colors.redAccent)))]));
   }
 
+  // 🔥 核心修改：支持删除单组数据
+  // isAdding=false 时，会从 tempRecords 中移除对应的数据
   void _onRecordChange(String exerciseName, String weight, String reps, int rir, bool isCore, bool isAdding) {
     if (isAdding) {
       String muscle = widget.targetMuscles.isNotEmpty ? widget.targetMuscles.first : "其他";
       tempRecords.add(PendingRecord(muscle: muscle, exercise: exerciseName, weight: weight, reps: reps, rir: rir, isCore: isCore, timestamp: DateTime.now().millisecondsSinceEpoch));
     } else {
-      tempRecords.removeWhere((r) => r.exercise == exerciseName && r.weight == weight && r.reps == reps);
+      // 移除时，匹配 动作名、重量、次数
+      // 注意：这里可能会误删相同重量次数的另一组，但实际影响不大
+      final index = tempRecords.indexWhere((r) => r.exercise == exerciseName && r.weight == weight && r.reps == reps);
+      if (index != -1) {
+        tempRecords.removeAt(index);
+      }
     }
     setState(() {}); _saveDraft();
   }
@@ -173,7 +180,6 @@ class _WorkoutPageState extends State<WorkoutPage> {
   }
 }
 
-// --- 卡片组件 ---
 class ExerciseCard extends StatefulWidget {
   final String name;
   final Function(int) onSetCompleted;
@@ -191,7 +197,7 @@ class SetData {
 class _ExerciseCardState extends State<ExerciseCard> with AutomaticKeepAliveClientMixin {
   @override
   bool get wantKeepAlive => true;
-  int restSeconds = 90; // 默认休息时间
+  int restSeconds = 90; 
   List<SetData> sets = [];
   bool isLoading = true;
   bool isCoreAction = false;
@@ -206,7 +212,6 @@ class _ExerciseCardState extends State<ExerciseCard> with AutomaticKeepAliveClie
     if (mounted) { setState(() { if (lastLog != null) { sets.add(SetData(weight: lastLog['weight']!, reps: lastLog['reps']!)); } else { sets.add(SetData(weight: '40', reps: '12')); } isLoading = false; }); }
   }
 
-  // 🔥 修复：找回了修改休息时间的弹窗
   void _showRestTimeDialog() {
     TextEditingController controller = TextEditingController(text: restSeconds.toString());
     showDialog(context: context, builder: (context) {
@@ -214,7 +219,6 @@ class _ExerciseCardState extends State<ExerciseCard> with AutomaticKeepAliveClie
         backgroundColor: Colors.grey[900],
         title: const Text('休息时长 (秒)', style: TextStyle(color: Colors.white)),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
-          // 手动输入框
           TextField(controller: controller, keyboardType: TextInputType.number, textAlign: TextAlign.center, style: const TextStyle(fontSize: 32, color: Colors.blueAccent, fontWeight: FontWeight.bold), decoration: const InputDecoration(border: InputBorder.none, suffixText: '秒', suffixStyle: TextStyle(color: Colors.grey, fontSize: 16))),
           const SizedBox(height: 20),
           Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
@@ -231,6 +235,21 @@ class _ExerciseCardState extends State<ExerciseCard> with AutomaticKeepAliveClie
     return await showDialog<int>(context: context, builder: (context) => AlertDialog(backgroundColor: Colors.grey[900], title: const Text('余量 (RIR)', style: TextStyle(color: Colors.white)), content: Wrap(spacing: 10, children: [0, 1, 2, 3, 4].map((rir) => ChoiceChip(label: Text(rir == 4 ? '4+' : '$rir', style: const TextStyle(color: Colors.white)), selected: false, backgroundColor: Colors.grey[800], onSelected: (_) => Navigator.pop(context, rir))).toList())));
   }
 
+  // 🔥 核心逻辑：删除单组
+  void _removeSet(int index) {
+    if (sets.length <= 1) return; // 至少保留一组
+    final removedSet = sets[index];
+    
+    setState(() {
+      sets.removeAt(index);
+    });
+
+    // 如果该组已经打钩（已提交），需要通知父组件将其从草稿中移除
+    if (removedSet.isDone) {
+      widget.onDataChanged(widget.name, removedSet.weightCtrl.text, removedSet.repsCtrl.text, removedSet.rir, isCoreAction, false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     super.build(context);
@@ -238,13 +257,20 @@ class _ExerciseCardState extends State<ExerciseCard> with AutomaticKeepAliveClie
     return Card(color: Colors.grey[900], margin: const EdgeInsets.all(12), child: Padding(padding: const EdgeInsets.all(16), child: Column(children: [
       Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
         Row(children: [Text(widget.name, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white)), const SizedBox(width: 8), GestureDetector(onTap: () => setState(() => isCoreAction = !isCoreAction), child: Icon(isCoreAction ? Icons.star : Icons.star_border, color: isCoreAction ? Colors.amber : Colors.grey[600]))]),
-        // 休息时间按钮
         TextButton.icon(onPressed: _showRestTimeDialog, icon: const Icon(Icons.timer, size: 16, color: Colors.blueAccent), label: Text('${restSeconds}s', style: const TextStyle(color: Colors.blueAccent)), style: TextButton.styleFrom(backgroundColor: Colors.blueAccent.withOpacity(0.1), padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4)))
       ]),
       ...sets.asMap().entries.map((entry) {
         SetData set = entry.value;
         return Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Row(children: [
-          Text('组 ${entry.key + 1}', style: const TextStyle(color: Colors.grey)), const SizedBox(width: 15),
+          // 🔥 每一行最左边增加删除按钮 (X)
+          GestureDetector(
+             onTap: () => _removeSet(entry.key),
+             child: const Padding(
+               padding: EdgeInsets.only(right: 12),
+               child: Icon(Icons.close, color: Colors.redAccent, size: 20),
+             ),
+          ),
+          
           Expanded(child: TextField(controller: set.weightCtrl, keyboardType: TextInputType.number, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white), decoration: InputDecoration(suffixText: 'KG', isDense: true, filled: true, fillColor: Colors.black, border: OutlineInputBorder(borderRadius: BorderRadius.circular(8))))), const SizedBox(width: 10),
           Expanded(child: TextField(controller: set.repsCtrl, keyboardType: TextInputType.number, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white), decoration: InputDecoration(suffixText: '次', isDense: true, filled: true, fillColor: Colors.black, border: OutlineInputBorder(borderRadius: BorderRadius.circular(8))))), const SizedBox(width: 15),
           GestureDetector(onTap: () async { if (!set.isDone) { final rir = await _showRIRDialog(); if (rir == null) return; setState(() { set.rir = rir; set.isDone = true; }); widget.onSetCompleted(restSeconds); widget.onDataChanged(widget.name, set.weightCtrl.text, set.repsCtrl.text, set.rir, isCoreAction, true); } else { setState(() => set.isDone = false); widget.onDataChanged(widget.name, set.weightCtrl.text, set.repsCtrl.text, set.rir, isCoreAction, false); } }, child: Icon(set.isDone ? Icons.check_circle : Icons.check_circle_outline, color: set.isDone ? Colors.greenAccent : Colors.grey, size: 30))

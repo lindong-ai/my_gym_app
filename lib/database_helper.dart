@@ -40,14 +40,20 @@ class DatabaseHelper {
     }
   }
 
-  Future<void> insertRecord(String muscle, String exercise, String weight, String reps, int rir, bool isCore) async {
+ // 修改前可能没有 timestamp 参数，现在加上
+  Future<void> insertRecord(String muscle, String exercise, String weight, String reps, int rir, bool isCore, [int? customDate]) async {
     final db = await instance.database;
     await db.insert('records', {
-      'muscle': muscle, 'exercise': exercise, 'weight': weight, 'reps': reps,
-      'rir': rir, 'is_core': isCore ? 1 : 0, 'date': DateTime.now().millisecondsSinceEpoch,
+      'muscle': muscle,
+      'exercise': exercise,
+      'weight': weight,
+      'reps': reps,
+      'rir': rir,
+      'is_core': isCore ? 1 : 0,
+      // 如果传了 customDate 就用它，否则用现在
+      'date': customDate ?? DateTime.now().millisecondsSinceEpoch,
     });
   }
-
   // 🔥 新增：删除单条记录
   Future<int> deleteRecord(int id) async {
     final db = await instance.database;
@@ -100,23 +106,95 @@ class DatabaseHelper {
   Future<List<String>> getLastWorkoutExercises(String muscle) async {
     final db = await instance.database;
     
-    // 1. 先找到该部位最近的一次训练日期 (倒序取第1个)
+    // 1. 找到该部位最近的一个“日期” (忽略时分秒差异，按天归类)
+    // 我们直接找最近的一条记录，取它的日期字符串
     final dateResult = await db.rawQuery(
       "SELECT date FROM records WHERE muscle = ? ORDER BY date DESC LIMIT 1",
       [muscle]
     );
 
-    if (dateResult.isEmpty) return []; // 以前没练过，返回空
-
-    int lastDate = dateResult.first['date'] as int;
-
-    // 2. 找到那一天，该部位练过的所有动作 (按 ID 排序保证顺序)
-    // 使用 DISTINCT 避免同一个动作出现多次
-    final exerciseResult = await db.rawQuery(
-      "SELECT DISTINCT exercise FROM records WHERE muscle = ? AND date = ? ORDER BY id ASC",
-      [muscle, lastDate]
+    if (dateResult.isEmpty) return [];
+    
+    // 获取那条记录的具体时间戳
+    int lastTs = dateResult.first['date'] as int;
+    
+    // 2. 算出那一天的起止范围 (粗略容错，比如前后 12 小时) 
+    // 或者更严谨：使用 SQLite 的 strftime 转换
+    // 为了兼容 Windows FFI 驱动，我们用 Dart 来做范围判断比较稳妥
+    
+    // 简单的策略：直接查最近 100 条记录，在内存里找和 lastTs 是同一天的
+    final allRecent = await db.query('records', 
+      where: 'muscle = ?', 
+      whereArgs: [muscle],
+      orderBy: 'date DESC',
+      limit: 50
     );
 
-    return exerciseResult.map((e) => e['exercise'] as String).toList();
+    DateTime targetDate = DateTime.fromMillisecondsSinceEpoch(lastTs);
+    List<String> exercises = [];
+
+    for (var row in allRecent) {
+      DateTime rowDate = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
+      // 如果是同一天 (Year, Month, Day 相同)
+      if (rowDate.year == targetDate.year && rowDate.month == targetDate.month && rowDate.day == targetDate.day) {
+        String ex = row['exercise'] as String;
+        if (!exercises.contains(ex)) {
+          exercises.add(ex); // 保持倒序，所以这里加入的是倒序的
+        }
+      }
+    }
+    
+    // 因为是倒序查的，为了符合训练习惯，我们把列表反转回来（先做的动作排前面）
+    return exercises.reversed.toList();
+  }
+  // 🔥 [新增] 智能组合记忆：根据选中的肌群组合，查找最近一次完全匹配的训练课表
+  Future<List<String>> getExercisesByCombination(Set<String> targetMuscles) async {
+    final db = await instance.database;
+    
+    // 取出所有数据（为了性能，取最近 1000 条）
+    final allRecords = await db.query('records', orderBy: 'date DESC', limit: 1000);
+    
+    if (allRecords.isEmpty) return [];
+
+    // 内存分组：按 "yyyy-MM-dd" 分组
+    Map<String, Set<String>> dailyMuscles = {};
+    Map<String, List<String>> dailyExercises = {};
+
+    for (var row in allRecords) {
+      DateTime dt = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
+      String dateKey = "${dt.year}-${dt.month}-${dt.day}"; // 生成日期 Key
+      
+      String muscle = row['muscle'] as String;
+      String exercise = row['exercise'] as String;
+
+      // 初始化
+      if (!dailyMuscles.containsKey(dateKey)) {
+        dailyMuscles[dateKey] = {};
+        dailyExercises[dateKey] = [];
+      }
+
+      dailyMuscles[dateKey]!.add(muscle);
+      
+      // 注意：这里是倒序遍历的，所以动作是倒序进去的
+      if (!dailyExercises[dateKey]!.contains(exercise)) {
+        dailyExercises[dateKey]!.add(exercise);
+      }
+    }
+
+    // 遍历每一天，寻找匹配
+    for (var dateKey in dailyMuscles.keys) {
+      final musclesThatDay = dailyMuscles[dateKey]!;
+      
+      // 核心比对：集合内容是否一致
+      if (musclesThatDay.length == targetMuscles.length && 
+          musclesThatDay.containsAll(targetMuscles)) {
+        
+        // 找到了匹配的那一天！
+        // 因为上面是倒序添加的，这里要反转一下恢复正常训练顺序
+        return dailyExercises[dateKey]!.reversed.toList();
+      }
+    }
+
+    return [];
   }
 }
