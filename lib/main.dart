@@ -1,26 +1,21 @@
-import 'dart:io'; // 1. 引入系统判断库
+import 'dart:io';
+import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:sqflite_common_ffi/sqflite_ffi.dart'; // 2. 引入电脑版驱动
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:shared_preferences/shared_preferences.dart'; // 引入缓存
 import 'workout_page.dart';
 import 'notification_helper.dart';
 import 'database_helper.dart';
+import 'report_page.dart';
+import 'history_page.dart'; // 引入历史页
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-
-  // 🔥 核心修复：如果是 Windows/Linux，初始化数据库驱动
   if (Platform.isWindows || Platform.isLinux) {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
   }
-
-  // 尝试初始化通知
-  try {
-    await NotificationHelper.init();
-  } catch (e) {
-    print('⚠️ 电脑端跳过通知初始化: $e');
-  }
-
+  await NotificationHelper.init();
   runApp(const MyGymApp());
 }
 
@@ -32,12 +27,7 @@ class MyGymApp extends StatelessWidget {
     return MaterialApp(
       title: '极简健身',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        brightness: Brightness.dark,
-        scaffoldBackgroundColor: Colors.black,
-        primaryColor: Colors.blueAccent,
-        useMaterial3: true,
-      ),
+      theme: ThemeData(brightness: Brightness.dark, scaffoldBackgroundColor: Colors.black, primaryColor: Colors.blueAccent, useMaterial3: true),
       home: const HomePage(),
     );
   }
@@ -45,7 +35,6 @@ class MyGymApp extends StatelessWidget {
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
-
   @override
   State<HomePage> createState() => _HomePageState();
 }
@@ -55,13 +44,80 @@ class _HomePageState extends State<HomePage> {
   final Set<String> selectedMuscles = {};
 
   @override
+  void initState() {
+    super.initState();
+    // 🔥 启动时检查是否有未完成的训练
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkDraft());
+  }
+
+  Future<void> _checkDraft() async {
+    final prefs = await SharedPreferences.getInstance();
+    final String? draftJson = prefs.getString('workout_draft');
+    final String? musclesJson = prefs.getString('draft_muscles');
+
+    if (draftJson != null && musclesJson != null) {
+      // 发现草稿，弹窗提示
+      if (!mounted) return;
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => AlertDialog(
+          backgroundColor: Colors.grey[900],
+          title: const Text('发现未完成的训练', style: TextStyle(color: Colors.white)),
+          content: const Text('是否恢复上次意外退出的进度？', style: TextStyle(color: Colors.grey)),
+          actions: [
+            TextButton(
+              onPressed: () {
+                prefs.remove('workout_draft'); // 用户选择放弃
+                Navigator.pop(context);
+              },
+              child: const Text('放弃'),
+            ),
+            TextButton(
+              onPressed: () {
+                Navigator.pop(context);
+                _restoreWorkout(draftJson, musclesJson);
+              },
+              child: const Text('恢复', style: TextStyle(color: Colors.blueAccent, fontWeight: FontWeight.bold)),
+            ),
+          ],
+        ),
+      );
+    }
+  }
+
+  void _restoreWorkout(String draftJson, String musclesJson) {
+    // 解析数据
+    List<dynamic> list = jsonDecode(draftJson);
+    List<PendingRecord> records = list.map((e) => PendingRecord.fromJson(e)).toList();
+    
+    List<dynamic> musclesList = jsonDecode(musclesJson);
+    Set<String> muscles = musclesList.map((e) => e.toString()).toSet();
+
+    // 跳转并传递数据
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (c) => WorkoutPage(targetMuscles: muscles, restoreData: records)),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('今天练哪里？', style: TextStyle(fontWeight: FontWeight.bold)),
+        title: const Text('今天练哪里？'),
         backgroundColor: Colors.black,
         centerTitle: true,
         actions: [
+          // 🔥 历史记录入口
+          IconButton(
+            icon: const Icon(Icons.history, color: Colors.white),
+            onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (c) => const HistoryPage())),
+          ),
+          IconButton(
+            icon: const Icon(Icons.show_chart, color: Colors.blueAccent),
+            onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (c) => const ReportPage())),
+          ),
           IconButton(
             icon: const Icon(Icons.bar_chart, color: Colors.white),
             onPressed: _showStatsDialog,
@@ -71,77 +127,27 @@ class _HomePageState extends State<HomePage> {
       body: Padding(
         padding: const EdgeInsets.all(16.0),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              '选择目标肌群',
-              style: TextStyle(fontSize: 18, color: Colors.grey),
-            ),
-            const SizedBox(height: 16),
             Expanded(
               child: ListView.builder(
                 itemCount: muscleGroups.length,
                 itemBuilder: (context, index) {
                   final muscle = muscleGroups[index];
                   final isSelected = selectedMuscles.contains(muscle);
-
                   return GestureDetector(
-                    onTap: () {
-                      setState(() {
-                        if (isSelected) {
-                          selectedMuscles.remove(muscle);
-                        } else {
-                          selectedMuscles.add(muscle);
-                        }
-                      });
-                    },
+                    onTap: () => setState(() => isSelected ? selectedMuscles.remove(muscle) : selectedMuscles.add(muscle)),
                     child: Container(
                       margin: const EdgeInsets.only(bottom: 12),
                       padding: const EdgeInsets.all(20),
-                      decoration: BoxDecoration(
-                        color: isSelected ? Colors.blueAccent : Colors.grey[900],
-                        borderRadius: BorderRadius.circular(12),
-                        border: isSelected ? Border.all(color: Colors.white, width: 2) : null,
-                      ),
+                      decoration: BoxDecoration(color: isSelected ? Colors.blueAccent : Colors.grey[900], borderRadius: BorderRadius.circular(12)),
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Text(
-                            muscle,
-                            style: const TextStyle(
-                                fontSize: 24,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white),
-                          ),
+                          Text(muscle, style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
                           FutureBuilder<Map<String, int>>(
                             future: DatabaseHelper.instance.getStats(muscle),
-                            builder: (context, snapshot) {
-                              if (!snapshot.hasData) {
-                                return const Text('...', style: TextStyle(color: Colors.grey));
-                              }
-                              final monthCount = snapshot.data!['month'];
-                              final totalCount = snapshot.data!['total'];
-
-                              return Column(
-                                crossAxisAlignment: CrossAxisAlignment.end,
-                                children: [
-                                  Text(
-                                    isSelected ? '已选择' : '本月: $monthCount 次',
-                                    style: TextStyle(
-                                      color: isSelected ? Colors.white : Colors.grey,
-                                      fontSize: 14,
-                                      fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                                    ),
-                                  ),
-                                  if (!isSelected)
-                                    Text(
-                                      '总共: $totalCount 次',
-                                      style: const TextStyle(color: Colors.grey, fontSize: 12),
-                                    ),
-                                ],
-                              );
-                            },
-                          ),
+                            builder: (c, s) => Text(s.hasData ? '本月: ${s.data!['month']}次' : '...', style: const TextStyle(color: Colors.grey)),
+                          )
                         ],
                       ),
                     ),
@@ -153,27 +159,11 @@ class _HomePageState extends State<HomePage> {
               width: double.infinity,
               height: 60,
               child: ElevatedButton(
-                onPressed: selectedMuscles.isEmpty
-                    ? null
-                    : () async {
-                        await Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (context) => WorkoutPage(
-                                targetMuscles: selectedMuscles),
-                          ),
-                        );
-                        setState(() {});
-                      },
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.white,
-                  foregroundColor: Colors.black,
-                  disabledBackgroundColor: Colors.grey[800],
-                ),
-                child: const Text(
-                  '进入训练',
-                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
-                ),
+                onPressed: selectedMuscles.isEmpty ? null : () async {
+                  await Navigator.push(context, MaterialPageRoute(builder: (c) => WorkoutPage(targetMuscles: selectedMuscles)));
+                  setState(() {});
+                },
+                child: const Text('进入训练', style: TextStyle(fontSize: 20)),
               ),
             ),
           ],
@@ -185,41 +175,18 @@ class _HomePageState extends State<HomePage> {
   void _showStatsDialog() {
     showDialog(
       context: context,
-      builder: (context) {
-        return AlertDialog(
-          backgroundColor: Colors.grey[900],
-          title: const Text('详细统计', style: TextStyle(color: Colors.white)),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: muscleGroups.map((muscle) {
-              return FutureBuilder<Map<String, int>>(
-                future: DatabaseHelper.instance.getStats(muscle),
-                builder: (context, snapshot) {
-                  final statsText = snapshot.hasData 
-                      ? '本月 ${snapshot.data!['month']} / 总计 ${snapshot.data!['total']}'
-                      : '加载中...';
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8.0),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(muscle, style: const TextStyle(color: Colors.white, fontSize: 16)),
-                        Text(statsText, style: const TextStyle(color: Colors.grey)),
-                      ],
-                    ),
-                  );
-                },
-              );
-            }).toList(),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('关闭'),
-            ),
-          ],
-        );
-      },
+      builder: (context) => AlertDialog(
+        backgroundColor: Colors.grey[900],
+        title: const Text('详细统计', style: TextStyle(color: Colors.white)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: muscleGroups.map((m) => FutureBuilder<Map<String, int>>(
+            future: DatabaseHelper.instance.getStats(m),
+            builder: (c, s) => Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Text(m, style: const TextStyle(color: Colors.white)), Text(s.hasData ? '${s.data!['month']} / ${s.data!['total']}' : '...', style: const TextStyle(color: Colors.grey))])),
+          )).toList(),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
+      ),
     );
   }
 }
